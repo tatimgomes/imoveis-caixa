@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
 """
-Baixa a lista de imóveis da Caixa por estado (via mirror do GitHub, que contorna
-o bloqueio 403 do site da Caixa para datacenters) e gera o arquivo data.json
-consumido pelo painel (index.html).
-
-Mirror usado: https://github.com/vinirib/caixa-csv-mirror
-Os CSVs por UF são atualizados a cada 6h no mirror.
+Baixa a lista de imóveis da Caixa diretamente do site oficial usando Playwright
+(simula browser real, contornando o bloqueio 403 para datacenters) e gera o
+arquivo data.json consumido pelo painel (index.html).
 
 Uso:
     python scripts/update_data.py
@@ -15,13 +12,13 @@ import json
 import os
 import re
 import sys
-import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 
-# Mirror do GitHub — contorna o bloqueio 403 do site da Caixa para datacenters
-MIRROR_BASE = "https://github.com/vinirib/caixa-csv-mirror/releases/download/latest"
-# Fallback direto da Caixa (usado apenas se o mirror falhar para uma UF)
-CAIXA_BASE = "https://venda-imoveis.caixa.gov.br/listaweb"
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+
+CAIXA_DOWNLOAD_PAGE = "https://venda-imoveis.caixa.gov.br/sistema/download-lista.asp"
+CAIXA_CSV_BASE      = "https://venda-imoveis.caixa.gov.br/listaweb"
 
 UFS = [
     "AC","AL","AM","AP","BA","CE","DF","ES","GO","MA","MG","MS","MT",
@@ -29,46 +26,18 @@ UFS = [
 ]
 
 OUTPUT_PATH = "data.json"
-DATA_DIR = "data"
+DATA_DIR    = "data"
 
 
-def fetch_csv_text(url: str, label: str = "") -> str:
-    """Baixa o CSV e decodifica (windows-1252/latin1, formato padrão da Caixa)."""
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (compatible; painel-imoveis-caixa/1.0)"
-    })
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        raw = resp.read()
-    # mirror serve windows-1252; Caixa usa latin1 (compatíveis para PT-BR)
-    try:
-        return raw.decode("windows-1252")
-    except (UnicodeDecodeError, LookupError):
+# ── helpers de parsing ────────────────────────────────────────────────────────
+
+def decode_csv(raw: bytes) -> str:
+    for enc in ("windows-1252", "latin1", "utf-8"):
         try:
-            return raw.decode("latin1")
-        except UnicodeDecodeError:
-            return raw.decode("utf-8", errors="replace")
-
-
-def fetch_uf_csv(uf: str) -> str:
-    """Baixa o CSV de uma UF — tenta mirror primeiro, cai no site da Caixa."""
-    mirror_url = f"{MIRROR_BASE}/Lista_imoveis_{uf}.csv"
-    caixa_url  = f"{CAIXA_BASE}/Lista_imoveis_{uf}.csv"
-
-    try:
-        print(f"  [{uf}] mirror ...", file=sys.stderr, end=" ", flush=True)
-        text = fetch_csv_text(mirror_url, uf)
-        print("OK", file=sys.stderr)
-        return text
-    except Exception as e:
-        print(f"falhou ({e}) — tentando Caixa diretamente ...", file=sys.stderr, end=" ", flush=True)
-
-    try:
-        text = fetch_csv_text(caixa_url, uf)
-        print("OK", file=sys.stderr)
-        return text
-    except Exception as e:
-        print(f"falhou ({e}) — pulando UF {uf}.", file=sys.stderr)
-        return ""
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return raw.decode("utf-8", errors="replace")
 
 
 def parse_br_number(s: str):
@@ -112,13 +81,15 @@ def parse_descricao(desc: str):
 def parse_csv(text: str):
     lines = [l for l in re.split(r"\r\n|\r|\n", text) if l.strip()]
     if len(lines) < 2:
-        raise ValueError("Arquivo CSV vazio ou em formato inesperado.")
+        raise ValueError("CSV vazio ou formato inesperado.")
 
+    # data de geração declarada pela Caixa (linha 0)
     gen_date = None
     m = re.search(r"(\d{2}/\d{2}/\d{4})", lines[0])
     if m:
         gen_date = m.group(1)
 
+    # localiza linha de cabeçalho
     header_idx = None
     for i in range(min(len(lines), 5)):
         if re.search(r"UF;\s*Cidade|N[°ºo]\s*do\s*im[oó]vel", lines[i], re.I):
@@ -137,22 +108,22 @@ def parse_csv(text: str):
         return -1
 
     idx = {
-        "cod": col_index("imóvel", "imovel"),
-        "uf": col_index("uf"),
-        "cidade": col_index("cidade"),
-        "bairro": col_index("bairro"),
-        "endereco": col_index("endereço", "endereco"),
-        "preco": col_index("preço", "preco"),
-        "avaliacao": col_index("avaliação", "avaliacao"),
-        "desconto": col_index("desconto"),
+        "cod":         col_index("imóvel", "imovel"),
+        "uf":          col_index("uf"),
+        "cidade":      col_index("cidade"),
+        "bairro":      col_index("bairro"),
+        "endereco":    col_index("endereço", "endereco"),
+        "preco":       col_index("preço", "preco"),
+        "avaliacao":   col_index("avaliação", "avaliacao"),
+        "desconto":    col_index("desconto"),
         "financiamento": col_index("financiamento"),
-        "descricao": col_index("descrição", "descricao"),
-        "modalidade": col_index("modalidade"),
-        "link": col_index("link"),
+        "descricao":   col_index("descrição", "descricao"),
+        "modalidade":  col_index("modalidade"),
+        "link":        col_index("link"),
     }
 
     if idx["cod"] == -1 or idx["preco"] == -1 or idx["cidade"] == -1:
-        raise ValueError("Não foi possível identificar as colunas esperadas no CSV.")
+        raise ValueError("Colunas esperadas não encontradas no CSV.")
 
     rows = []
     for line in lines[header_idx + 1:]:
@@ -163,7 +134,7 @@ def parse_csv(text: str):
         if not cod_raw or not re.search(r"\d", cod_raw):
             continue
 
-        desc = cols[idx["descricao"]].strip() if idx["descricao"] != -1 else ""
+        desc   = cols[idx["descricao"]].strip() if idx["descricao"] != -1 else ""
         parsed = parse_descricao(desc)
 
         desconto = None
@@ -173,68 +144,112 @@ def parse_csv(text: str):
                 try:
                     desconto = float(draw.replace(",", ".")) / 100
                 except ValueError:
-                    desconto = None
+                    pass
 
         rows.append({
-            "cod": re.sub(r"\D", "", cod_raw),
-            "uf": cols[idx["uf"]].strip() if idx["uf"] != -1 else "",
-            "cidade": cols[idx["cidade"]].strip(),
-            "bairro": cols[idx["bairro"]].strip() if idx["bairro"] != -1 else "",
-            "endereco": cols[idx["endereco"]].strip() if idx["endereco"] != -1 else "",
-            "tipo": parsed["tipo"],
-            "area": parsed["area"],
-            "area_priv": parsed["area_priv"],
-            "quartos": parsed["quartos"],
-            "vagas": parsed["vagas"],
-            "preco": parse_br_number(cols[idx["preco"]]),
-            "avaliacao": parse_br_number(cols[idx["avaliacao"]]) if idx["avaliacao"] != -1 else None,
-            "desconto": desconto,
+            "cod":         re.sub(r"\D", "", cod_raw),
+            "uf":          cols[idx["uf"]].strip()          if idx["uf"]          != -1 else "",
+            "cidade":      cols[idx["cidade"]].strip(),
+            "bairro":      cols[idx["bairro"]].strip()      if idx["bairro"]      != -1 else "",
+            "endereco":    cols[idx["endereco"]].strip()    if idx["endereco"]    != -1 else "",
+            "tipo":        parsed["tipo"],
+            "area":        parsed["area"],
+            "area_priv":   parsed["area_priv"],
+            "quartos":     parsed["quartos"],
+            "vagas":       parsed["vagas"],
+            "preco":       parse_br_number(cols[idx["preco"]]),
+            "avaliacao":   parse_br_number(cols[idx["avaliacao"]]) if idx["avaliacao"] != -1 else None,
+            "desconto":    desconto,
             "financiamento": cols[idx["financiamento"]].strip() if idx["financiamento"] != -1 else "",
-            "modalidade": cols[idx["modalidade"]].strip() if idx["modalidade"] != -1 else "",
-            "link": cols[idx["link"]].strip() if idx["link"] != -1 else "",
+            "modalidade":  cols[idx["modalidade"]].strip()  if idx["modalidade"]  != -1 else "",
+            "link":        cols[idx["link"]].strip()        if idx["link"]        != -1 else "",
         })
 
     return rows, gen_date
 
 
-def fetch_mirror_release_date() -> str | None:
-    """Busca a data do último release do mirror via API do GitHub."""
-    api_url = "https://api.github.com/repos/vinirib/caixa-csv-mirror/releases/latest"
-    try:
-        req = urllib.request.Request(api_url, headers={
-            "User-Agent": "painel-imoveis-caixa/1.0",
-            "Accept": "application/vnd.github+json",
-        })
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read())
-        # published_at vem no formato ISO 8601
-        published = data.get("published_at", "")
-        if published:
-            dt = datetime.fromisoformat(published.replace("Z", "+00:00"))
-            return dt.strftime("%d/%m/%Y %H:%M")
-    except Exception as e:
-        print(f"  Aviso: não foi possível buscar data do mirror ({e})", file=sys.stderr)
-    return None
+# ── download via Playwright ───────────────────────────────────────────────────
 
+def fetch_all_csvs_playwright() -> dict[str, bytes]:
+    """
+    Abre o site da Caixa com Playwright (browser real), intercepta as respostas
+    dos CSVs e retorna {uf: bytes_do_csv}.
+    """
+    results = {}
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            accept_downloads=True,
+            locale="pt-BR",
+        )
+
+        # visita a página de download uma vez para pegar cookies de sessão
+        page = context.new_page()
+        print("  Abrindo página de download da Caixa ...", file=sys.stderr)
+        try:
+            page.goto(CAIXA_DOWNLOAD_PAGE, timeout=30_000, wait_until="domcontentloaded")
+        except PWTimeout:
+            print("  Timeout na página de download — continuando mesmo assim.", file=sys.stderr)
+
+        for uf in UFS:
+            csv_url = f"{CAIXA_CSV_BASE}/Lista_imoveis_{uf}.csv"
+            print(f"  [{uf}] baixando ...", file=sys.stderr, end=" ", flush=True)
+            try:
+                resp = context.request.get(
+                    csv_url,
+                    headers={
+                        "Referer": CAIXA_DOWNLOAD_PAGE,
+                        "Accept": "text/csv,text/plain,*/*",
+                    },
+                    timeout=60_000,
+                )
+                if resp.status == 200:
+                    body = resp.body()
+                    # sanidade: deve conter ao menos uma linha de dados
+                    snippet = body[:200]
+                    if b"Caixa" in snippet or b"imovel" in snippet.lower() or b";" in snippet:
+                        results[uf] = body
+                        print(f"OK ({len(body)//1024}KB)", file=sys.stderr)
+                    else:
+                        print(f"resposta suspeita (não parece CSV) — pulando.", file=sys.stderr)
+                else:
+                    print(f"HTTP {resp.status} — pulando.", file=sys.stderr)
+            except Exception as e:
+                print(f"erro: {e} — pulando.", file=sys.stderr)
+
+        browser.close()
+
+    return results
+
+
+# ── main ──────────────────────────────────────────────────────────────────────
 
 def main():
-    print(f"Baixando CSVs por UF via mirror do GitHub ...", file=sys.stderr)
+    print("Iniciando download dos CSVs via Playwright ...", file=sys.stderr)
 
     os.makedirs(DATA_DIR, exist_ok=True)
 
-    # busca data do último release do mirror (reflete quando o mirror baixou da Caixa)
-    mirror_date = fetch_mirror_release_date()
-    if mirror_date:
-        print(f"  Data do mirror: {mirror_date}", file=sys.stderr)
+    csv_map = fetch_all_csvs_playwright()
 
-    all_rows = []
-    ufs_meta = []
-    gen_date = None
+    if not csv_map:
+        raise SystemExit("Nenhum CSV baixado — abortando para não sobrescrever a base atual.")
+
+    all_rows  = []
+    ufs_meta  = []
+    gen_date  = None
 
     for uf in UFS:
-        text = fetch_uf_csv(uf)
-        if not text.strip():
+        raw = csv_map.get(uf)
+        if not raw:
             continue
+
+        text = decode_csv(raw)
 
         try:
             rows, gd = parse_csv(text)
@@ -243,10 +258,9 @@ def main():
             continue
 
         if not rows:
-            print(f"  [{uf}] nenhum imóvel encontrado — pulando.", file=sys.stderr)
+            print(f"  [{uf}] nenhum imóvel — pulando.", file=sys.stderr)
             continue
 
-        # usa a primeira data de geração encontrada como referência
         if gen_date is None and gd:
             gen_date = gd
 
@@ -259,22 +273,24 @@ def main():
         print(f"  [{uf}] {len(rows)} imóveis salvos.", file=sys.stderr)
 
     if not all_rows:
-        raise SystemExit("Nenhum imóvel encontrado em nenhuma UF — abortando para não sobrescrever a base atual.")
+        raise SystemExit("Nenhum imóvel processado — abortando.")
 
     index = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        # prefere data do mirror (quando foi baixado da Caixa); cai na data declarada no CSV
-        "source_date": mirror_date or gen_date,
-        "total_count": len(all_rows),
-        "ufs": ufs_meta,
+        "source_date":  gen_date,   # data declarada pela Caixa no cabeçalho do CSV
+        "total_count":  len(all_rows),
+        "ufs":          ufs_meta,
     }
 
     with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
 
-    print(f"\nOK: {len(all_rows)} imóveis em {len(ufs_meta)} UFs "
-          f"(pasta {DATA_DIR}/) + índice {OUTPUT_PATH} "
-          f"(data de geração da fonte: {gen_date})", file=sys.stderr)
+    print(
+        f"\nOK: {len(all_rows)} imóveis em {len(ufs_meta)} UFs "
+        f"(pasta {DATA_DIR}/) + índice {OUTPUT_PATH} "
+        f"(data de geração da fonte: {gen_date})",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":
