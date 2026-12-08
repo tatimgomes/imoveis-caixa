@@ -1,10 +1,9 @@
 name: Atualizar base de imóveis (Caixa)
 
 on:
-
+  # roda todos os dias às 06:00 UTC (03:00 horário de Brasília)
   schedule:
-    - cron: "0 6 * * *" 
-
+    - cron: "0 6 * * *"
   # permite disparar manualmente pela aba Actions do GitHub
   workflow_dispatch: {}
 
@@ -23,13 +22,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Instalar dependências Python
+        run: |
+          pip install --break-system-packages playwright
+
+      - name: Instalar browser Chromium (Playwright)
+        run: playwright install chromium --with-deps
+
       - name: Baixar e processar a lista de imóveis da Caixa
         run: python scripts/update_data.py
 
       - name: Verificar se houve mudança
         id: check_changes
         run: |
-          if git diff --quiet -- data.json data/; then
+          git add data.json data/
+          if git diff --cached --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -40,6 +47,5 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data.json data/
           git commit -m "chore: atualiza base de imóveis (automático)"
           git push
