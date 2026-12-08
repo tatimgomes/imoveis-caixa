@@ -1,47 +1,74 @@
 #!/usr/bin/env python3
 """
-Baixa a lista completa de imóveis da Caixa (todos os estados) e gera o
-arquivo data.json consumido pelo painel (index.html).
+Baixa a lista de imóveis da Caixa por estado (via mirror do GitHub, que contorna
+o bloqueio 403 do site da Caixa para datacenters) e gera o arquivo data.json
+consumido pelo painel (index.html).
+
+Mirror usado: https://github.com/vinirib/caixa-csv-mirror
+Os CSVs por UF são atualizados a cada 6h no mirror.
 
 Uso:
     python scripts/update_data.py
 """
 
 import json
+import os
 import re
 import sys
 import urllib.request
 from datetime import datetime, timezone
 
-CSV_URL = "https://venda-imoveis.caixa.gov.br/listaweb/Lista_imoveis_geral.csv"
+# Mirror do GitHub — contorna o bloqueio 403 do site da Caixa para datacenters
+MIRROR_BASE = "https://github.com/vinirib/caixa-csv-mirror/releases/download/latest"
+# Fallback direto da Caixa (usado apenas se o mirror falhar para uma UF)
+CAIXA_BASE = "https://venda-imoveis.caixa.gov.br/listaweb"
+
+UFS = [
+    "AC","AL","AM","AP","BA","CE","DF","ES","GO","MA","MG","MS","MT",
+    "PA","PB","PE","PI","PR","RJ","RN","RO","RR","RS","SC","SE","SP","TO"
+]
+
 OUTPUT_PATH = "data.json"
 DATA_DIR = "data"
 
-KEY_MAP = {
-    "n_imovel": "cod",
-    "uf": "uf",
-    "cidade": "cidade",
-    "bairro": "bairro",
-    "endereco": "endereco",
-    "preco": "preco",
-    "avaliacao": "avaliacao",
-    "desconto": "desconto",
-    "financiamento": "financiamento",
-    "descricao": "descricao",
-    "modalidade": "modalidade",
-    "link": "link",
-}
 
-
-def fetch_csv_text(url: str) -> str:
-    """Baixa o CSV e decodifica (latin1, formato padrão da Caixa)."""
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+def fetch_csv_text(url: str, label: str = "") -> str:
+    """Baixa o CSV e decodifica (windows-1252/latin1, formato padrão da Caixa)."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; painel-imoveis-caixa/1.0)"
+    })
+    with urllib.request.urlopen(req, timeout=60) as resp:
         raw = resp.read()
+    # mirror serve windows-1252; Caixa usa latin1 (compatíveis para PT-BR)
     try:
-        return raw.decode("latin1")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace")
+        return raw.decode("windows-1252")
+    except (UnicodeDecodeError, LookupError):
+        try:
+            return raw.decode("latin1")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="replace")
+
+
+def fetch_uf_csv(uf: str) -> str:
+    """Baixa o CSV de uma UF — tenta mirror primeiro, cai no site da Caixa."""
+    mirror_url = f"{MIRROR_BASE}/Lista_imoveis_{uf}.csv"
+    caixa_url  = f"{CAIXA_BASE}/Lista_imoveis_{uf}.csv"
+
+    try:
+        print(f"  [{uf}] mirror ...", file=sys.stderr, end=" ", flush=True)
+        text = fetch_csv_text(mirror_url, uf)
+        print("OK", file=sys.stderr)
+        return text
+    except Exception as e:
+        print(f"falhou ({e}) — tentando Caixa diretamente ...", file=sys.stderr, end=" ", flush=True)
+
+    try:
+        text = fetch_csv_text(caixa_url, uf)
+        print("OK", file=sys.stderr)
+        return text
+    except Exception as e:
+        print(f"falhou ({e}) — pulando UF {uf}.", file=sys.stderr)
+        return ""
 
 
 def parse_br_number(s: str):
@@ -171,43 +198,57 @@ def parse_csv(text: str):
 
 
 def main():
-    print(f"Baixando {CSV_URL} ...", file=sys.stderr)
-    text = fetch_csv_text(CSV_URL)
+    print(f"Baixando CSVs por UF via mirror do GitHub ...", file=sys.stderr)
 
-    print("Processando CSV ...", file=sys.stderr)
-    rows, gen_date = parse_csv(text)
-
-    if not rows:
-        raise SystemExit("Nenhum imóvel encontrado no CSV — abortando para não sobrescrever a base atual.")
-
-    # agrupa por UF para manter cada arquivo pequeno (uploads e fetch mais leves)
-    by_uf = {}
-    for row in rows:
-        by_uf.setdefault(row["uf"] or "—", []).append(row)
-
-    import os
     os.makedirs(DATA_DIR, exist_ok=True)
 
+    all_rows = []
     ufs_meta = []
-    for uf in sorted(by_uf.keys()):
-        items = by_uf[uf]
+    gen_date = None
+
+    for uf in UFS:
+        text = fetch_uf_csv(uf)
+        if not text.strip():
+            continue
+
+        try:
+            rows, gd = parse_csv(text)
+        except Exception as e:
+            print(f"  [{uf}] erro ao processar CSV: {e}", file=sys.stderr)
+            continue
+
+        if not rows:
+            print(f"  [{uf}] nenhum imóvel encontrado — pulando.", file=sys.stderr)
+            continue
+
+        # usa a primeira data de geração encontrada como referência
+        if gen_date is None and gd:
+            gen_date = gd
+
         fname = f"{uf}.json"
         with open(os.path.join(DATA_DIR, fname), "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False, separators=(",", ":"))
-        ufs_meta.append({"uf": uf, "count": len(items), "file": f"{DATA_DIR}/{fname}"})
+            json.dump(rows, f, ensure_ascii=False, separators=(",", ":"))
+
+        ufs_meta.append({"uf": uf, "count": len(rows), "file": f"{DATA_DIR}/{fname}"})
+        all_rows.extend(rows)
+        print(f"  [{uf}] {len(rows)} imóveis salvos.", file=sys.stderr)
+
+    if not all_rows:
+        raise SystemExit("Nenhum imóvel encontrado em nenhuma UF — abortando para não sobrescrever a base atual.")
 
     index = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source_date": gen_date,
-        "total_count": len(rows),
+        "total_count": len(all_rows),
         "ufs": ufs_meta,
     }
 
     with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
 
-    print(f"OK: {len(rows)} imóveis em {len(ufs_meta)} arquivos (pasta {DATA_DIR}/) "
-          f"+ índice {OUTPUT_PATH} (data de geração da fonte: {gen_date})", file=sys.stderr)
+    print(f"\nOK: {len(all_rows)} imóveis em {len(ufs_meta)} UFs "
+          f"(pasta {DATA_DIR}/) + índice {OUTPUT_PATH} "
+          f"(data de geração da fonte: {gen_date})", file=sys.stderr)
 
 
 if __name__ == "__main__":
