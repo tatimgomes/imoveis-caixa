@@ -197,10 +197,35 @@ def parse_csv(text: str):
     return rows, gen_date
 
 
+def fetch_mirror_release_date() -> str | None:
+    """Busca a data do último release do mirror via API do GitHub."""
+    api_url = "https://api.github.com/repos/vinirib/caixa-csv-mirror/releases/latest"
+    try:
+        req = urllib.request.Request(api_url, headers={
+            "User-Agent": "painel-imoveis-caixa/1.0",
+            "Accept": "application/vnd.github+json",
+        })
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        # published_at vem no formato ISO 8601
+        published = data.get("published_at", "")
+        if published:
+            dt = datetime.fromisoformat(published.replace("Z", "+00:00"))
+            return dt.strftime("%d/%m/%Y %H:%M")
+    except Exception as e:
+        print(f"  Aviso: não foi possível buscar data do mirror ({e})", file=sys.stderr)
+    return None
+
+
 def main():
     print(f"Baixando CSVs por UF via mirror do GitHub ...", file=sys.stderr)
 
     os.makedirs(DATA_DIR, exist_ok=True)
+
+    # busca data do último release do mirror (reflete quando o mirror baixou da Caixa)
+    mirror_date = fetch_mirror_release_date()
+    if mirror_date:
+        print(f"  Data do mirror: {mirror_date}", file=sys.stderr)
 
     all_rows = []
     ufs_meta = []
@@ -238,7 +263,8 @@ def main():
 
     index = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "source_date": gen_date,
+        # prefere data do mirror (quando foi baixado da Caixa); cai na data declarada no CSV
+        "source_date": mirror_date or gen_date,
         "total_count": len(all_rows),
         "ufs": ufs_meta,
     }
